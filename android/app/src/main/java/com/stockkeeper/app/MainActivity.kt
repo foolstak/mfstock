@@ -7,6 +7,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Text
+import androidx.compose.ui.unit.dp
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.dynamicLightColorScheme
@@ -23,6 +26,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.stockkeeper.app.data.AppUser
+import com.stockkeeper.app.data.Backend
 import com.stockkeeper.app.ui.LoginScreen
 import com.stockkeeper.app.ui.admin.AdminScreen
 import com.stockkeeper.app.ui.manager.ManagerScreen
@@ -33,7 +37,11 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        setContent { StockTheme { StockApp() } }
+        setContent {
+            StockTheme {
+                if (Backend.isConfigured) StockApp() else NotConfigured()
+            }
+        }
     }
 }
 
@@ -45,6 +53,16 @@ fun StockTheme(content: @Composable () -> Unit) {
         lightColorScheme(primary = Color(0xFF2E6B3F), secondary = Color(0xFF8A5A00))
     }
     MaterialTheme(colorScheme = colors, content = content)
+}
+
+@Composable
+private fun NotConfigured() {
+    Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
+        Text(
+            "This build has no Supabase project set. Add supabase.url and supabase.key to " +
+                "android/local.properties and build again (see the README)."
+        )
+    }
 }
 
 @Composable

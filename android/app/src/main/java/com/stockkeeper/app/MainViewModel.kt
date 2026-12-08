@@ -15,11 +15,11 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 
 sealed interface SessionState {
     data object Loading : SessionState
@@ -37,11 +37,10 @@ class MainViewModel : ViewModel() {
         if (uid == null) {
             logoutMessage.map { SessionState.LoggedOut(it) }
         } else {
-            repo.userDoc(uid)
-                // A first read from an empty offline cache says nothing; wait for the server.
-                .filter { it.user != null || !it.fromCache }
-                .map { snap ->
-                    val user = snap.user
+            repo.users()
+                .map { list -> list.firstOrNull { it.uid == uid } }
+                .distinctUntilChanged()
+                .map { user ->
                     if (user != null && user.active) {
                         SessionState.LoggedIn(user)
                     } else {
@@ -92,6 +91,6 @@ class MainViewModel : ViewModel() {
 
     fun logout() {
         logoutMessage.value = null
-        repo.signOut()
+        viewModelScope.launch { repo.signOut() }
     }
 }

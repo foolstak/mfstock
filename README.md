@@ -1,13 +1,14 @@
 # Stock Keeper
 
-An Android app for counting restaurant stock. It runs on Firebase, so 30 people can count at the
-same time and everyone sees each other's updates straight away.
+An Android app for counting restaurant stock. It runs on Supabase's free plan, so 30 people can
+count at the same time and everyone sees each other's updates straight away.
 
 | Folder | What it is |
 |---|---|
 | `android/` | The app (Kotlin, Jetpack Compose) |
-| `firebase/firestore.rules` | Who can read and change what |
-| `firebase/functions/` | Adding people, PIN resets, and the nightly WhatsApp report |
+| `supabase/migrations/0001_init.sql` | The database: tables, who can read and change what, and saving counts |
+| `supabase/functions/` | Adding people, PIN resets, and the WhatsApp report |
+| `supabase/schedule.sql` | Runs the report every night |
 
 ## What the app does
 
@@ -41,85 +42,110 @@ same time and everyone sees each other's updates straight away.
 - **WhatsApp**: the restaurant name, the group to send to, and the on/off switch for the
   10:30 pm report.
 
-**Every night at 10:30 pm** a Cloud Function sends the stock report to the WhatsApp group. It lists
-items running low and stock that is expired or due to expire, then everything by section, then who
-counted today. Each night's text is also saved in the `reports` collection, marked sent or failed.
+**Every night at 10:30 pm** the stock report goes to the WhatsApp group. It lists items running low
+and stock that is expired or due to expire, then everything by section, then who counted today.
+Each night's text is also saved in the `reports` table, marked sent or failed. If sending fails,
+it tries again every 15 minutes until midnight.
 
-**Later: predicting orders.** Every count is kept in `stockHistory` (item, quantities, dates, who,
+**Later: predicting orders.** Every count is kept in `stock_history` (item, quantities, dates, who,
 when), so that data will already be building up when the prediction feature is added.
 
 ## Setting it up
 
-### 1. Firebase project
-1. Create a project at <https://console.firebase.google.com>.
-2. Move it to the **Blaze** (pay-as-you-go) plan, which Cloud Functions and the nightly schedule
-   need. At 30 users this should stay within the free allowance or cost a few rupees a month, but
-   set a budget alert anyway.
-3. **Authentication → Sign-in method**: turn on **Email/Password**. Staff never see an e-mail:
-   the username `priya` is stored as `priya@stock-app.local`.
-4. **Firestore Database**: create it in production mode. `asia-south1 (Mumbai)` is a good location
-   for India.
-5. **Project settings → Add app → Android**, package name `com.stockkeeper.app`. Download
-   `google-services.json` and put it in `android/app/`.
+### 1. Supabase project (free)
+1. Sign up at <https://supabase.com> and create a project on the **Free** plan. Pick the region
+   nearest the restaurant (Mumbai for India). Note the database password somewhere safe.
+2. **SQL Editor → New query**: paste all of `supabase/migrations/0001_init.sql` and run it.
+3. **Authentication → Sign In / Providers**:
+   - Keep **Email** turned on.
+   - Turn **off** "Allow new users to sign up". Only the admin adds people, from the app.
+   Staff never see an e-mail: the username `priya` is stored as `priya@stock-app.local`.
+4. **Project Settings → API Keys**: copy the project URL and the **publishable** key (or the
+   legacy **anon** key). Both are safe to put in the app. Never put the **secret** or
+   **service_role** key in the app.
 
 ### 2. WhatsApp gateway
 Meta's official WhatsApp Business API can't post into an ordinary WhatsApp group, so the report
 goes through a gateway. A gateway links a phone number to WhatsApp the way WhatsApp Web does.
 Two are supported:
 
-- **Whapi.Cloud** (default): create a channel, scan the QR code with the restaurant's WhatsApp
-  phone, and copy the API token. The group ID (like `120363012345678901@g.us`) is listed in their
-  dashboard or by `GET /groups`.
-- **Green API**: create an instance, scan the QR code, and note the instance ID and token. Group
-  IDs end in `@g.us`.
+- **Whapi.Cloud** (default): create a channel, scan the QR
+  code with the restaurant's WhatsApp phone, and copy the API token. The group ID (like
+  `120363012345678901@g.us`) is listed in their dashboard or by `GET /groups`.
+- **Green API**: create an instance, scan the QR code, and note the
+  instance ID and token. Group IDs end in `@g.us`.
 
 Use a phone number that is in the group, and preferably not someone's personal number. These
 gateways are not run by Meta, and WhatsApp can block numbers used this way, although a single
-message a day is very low risk.
+message a day is very low risk. Both have free or trial plans; check their current pricing.
 
-### 3. Deploy the backend
+### 3. Deploy the server functions
+Install the [Supabase CLI](https://supabase.com/docs/guides/cli), then, from the repository folder:
 ```bash
-npm install -g firebase-tools
-firebase login
-cd firebase
-firebase use --add            # pick your project
-cp functions/.env.example functions/.env   # set your time zone and gateway
-firebase functions:secrets:set WHATSAPP_API_TOKEN
-(cd functions && npm install)
-firebase deploy
+supabase login
+supabase link --project-ref YOUR-PROJECT-REF
+supabase functions deploy admin-users --no-verify-jwt
+supabase functions deploy send-report --no-verify-jwt
+supabase secrets set REPORT_TIMEZONE=Asia/Kolkata WHATSAPP_PROVIDER=whapi WHATSAPP_API_TOKEN=your-token CRON_SECRET=any-long-random-text
 ```
-Functions run in `asia-south1`. To use another region, change `REGION` in
-`functions/src/index.ts` and `FUNCTIONS_REGION` in
-`android/app/src/main/java/com/stockkeeper/app/data/StockRepository.kt` to match.
+For Green API, use `WHATSAPP_PROVIDER=greenapi` and also set `WHATSAPP_INSTANCE_ID`. If Green API
+gives your instance its own address, set `WHATSAPP_API_BASE` to it.
 
-### 4. Build the app
-Open `android/` in Android Studio and press Run, or use the command line:
+`--no-verify-jwt` is needed because the functions check who is calling themselves: logged-in
+admins and managers from the app, and the nightly schedule through `CRON_SECRET`.
+
+### 4. Turn on the nightly report
+Open `supabase/schedule.sql` and replace `YOUR-PROJECT-REF` and `YOUR-CRON-SECRET` (the same value
+as `CRON_SECRET` above). Then run it in the SQL Editor. It calls the report function every 15
+minutes. The function only sends once a day, at 22:30 in `REPORT_TIMEZONE`.
+
+### 5. Build the app
+Add your project to `android/local.properties`. Android Studio creates that file; don't commit it.
+```
+supabase.url=https://YOUR-PROJECT-REF.supabase.co
+supabase.key=your-publishable-or-anon-key
+```
+Then open `android/` in Android Studio and press Run, or use the command line:
 ```bash
 cd android && ./gradlew assembleDebug
 ```
 The APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. Install it on the
-restaurant's phones or tablets. For the Play Store, or for installs you can update reliably,
-build a signed release.
+restaurant's phones or tablets. For installs you can update reliably, build a signed release.
 
-### 5. First login
+### 6. First login
 1. On the login screen, tap **First-time setup: create the admin**. This works only once.
 2. Log in as the admin. In **Admin → WhatsApp**, enter the restaurant name and group ID, switch
    the nightly report on, and tap **Send a test report now**.
 3. **Admin → Items**: add everything staff will count.
 4. **Admin → People**: add staff and managers, each with their own username and PIN.
 
-## Data layout (Firestore)
-| Collection | Contents |
+## Staying on the free plan
+At the time of writing, Supabase's free plan includes a 500 MB database, 5 GB of data transfer a
+month, 200 live connections at once, and 500,000 function calls a month. Check
+<https://supabase.com/pricing> for the current figures.
+- **Data transfer** is the limit to watch. The app loads the full list once when someone logs in;
+  after that only changed rows are sent. Thirty staff using it every day should use well under
+  2 GB a month.
+- **Inactive projects are paused.** A free project with no activity for a week is paused. Daily use
+  prevents this. After a long closure, open the Supabase dashboard and press **Restore**.
+- **No automatic backups** on the free plan. To keep a copy, export the tables from the dashboard
+  now and then (**Table Editor → Export to CSV**), especially `stock_history`.
+
+## Data layout (Postgres)
+| Table | Contents |
 |---|---|
-| `users/{uid}` | name, username, role (`STAFF`/`MANAGER`/`ADMIN`), active |
-| `items/{id}` | name, area, category, source, unit, minQty, active |
-| `stock/{itemId}` | the latest count: `batches[{qty, useBy, source}]`, updatedBy, updatedByName, updatedAt, version |
-| `stockHistory/{id}` | every count ever saved (for order prediction later) |
-| `logins/{id}` | who logged in, when, and on which device |
-| `settings/app` | restaurantName, whatsappGroupId, whatsappEnabled |
-| `reports/{yyyy-mm-dd}` | the text of each night's report and whether it was sent |
+| `profiles` | name, username, role (`STAFF`/`MANAGER`/`ADMIN`), active; one row per login |
+| `items` | name, area, category, source, unit, min_qty, active |
+| `stock` | the latest count per item: `batches[{qty, use_by, source}]`, updated_by, updated_by_name, updated_at, version |
+| `stock_history` | every count ever saved (for order prediction later) |
+| `logins` | who logged in, when, and on which device |
+| `settings` | restaurant_name, whatsapp_group_id, whatsapp_enabled |
+| `reports` | the text of each night's report and whether it was sent |
+
+Counts are saved only through the `save_stock` database function. It locks the item's row,
+refuses the save if someone else saved first, and writes the history entry in the same step.
 
 ## Tests
 ```bash
-cd firebase/functions && npm test     # report formatting
+cd supabase && npm test     # report formatting (Node 22.6 or newer)
 ```

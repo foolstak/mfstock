@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildReport, splitMessage, ItemDoc, StockDoc } from "./report";
+import { buildReport, splitMessage } from "../functions/_shared/report.ts";
+import type { ItemDoc, StockDoc } from "../functions/_shared/report.ts";
 
 const items: ItemDoc[] = [
   { id: "a", name: "Dosa batter", area: "KITCHEN", category: "PREMADE", source: "ONSITE", unit: "tub", minQty: 4 },

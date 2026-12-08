@@ -1,98 +1,175 @@
 package com.stockkeeper.app.data
 
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.firestore.DocumentSnapshot
-import com.google.firebase.firestore.FieldValue
-import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.Query
-import com.google.firebase.firestore.SetOptions
-import com.google.firebase.functions.FirebaseFunctions
-import kotlinx.coroutines.channels.awaitClose
+import com.stockkeeper.app.BuildConfig
+import io.github.jan.supabase.auth.Auth
+import io.github.jan.supabase.auth.auth
+import io.github.jan.supabase.auth.providers.builtin.Email
+import io.github.jan.supabase.auth.status.SessionStatus
+import io.github.jan.supabase.createSupabaseClient
+import io.github.jan.supabase.functions.Functions
+import io.github.jan.supabase.functions.functions
+import io.github.jan.supabase.postgrest.Postgrest
+import io.github.jan.supabase.postgrest.exception.PostgrestRestException
+import io.github.jan.supabase.postgrest.from
+import io.github.jan.supabase.postgrest.postgrest
+import io.github.jan.supabase.realtime.PostgresAction
+import io.github.jan.supabase.realtime.Realtime
+import io.github.jan.supabase.realtime.RealtimeChannel
+import io.github.jan.supabase.realtime.channel
+import io.github.jan.supabase.realtime.decodeRecord
+import io.github.jan.supabase.realtime.postgresChangeFlow
+import io.github.jan.supabase.realtime.realtime
+import io.ktor.client.statement.bodyAsText
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
-import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import java.time.LocalDate
+import java.util.UUID
 
-/** Must match REGION in firebase/functions/src/index.ts. */
-const val FUNCTIONS_REGION = "asia-south1"
-
-/** Staff log in with a username and PIN; Firebase Auth stores them as this e-mail. */
+/** Staff log in with a username and PIN; Supabase Auth stores them as this e-mail. */
 fun usernameToEmail(username: String) = "${username.trim().lowercase()}@stock-app.local"
 
+/** A message from the server meant for the person using the app. */
+class ServerMessageException(message: String) : Exception(message)
+
+object Backend {
+    val isConfigured: Boolean =
+        BuildConfig.SUPABASE_URL.isNotBlank() && BuildConfig.SUPABASE_KEY.isNotBlank()
+
+    val client by lazy {
+        createSupabaseClient(BuildConfig.SUPABASE_URL, BuildConfig.SUPABASE_KEY) {
+            install(Auth)
+            install(Postgrest)
+            install(Realtime)
+            install(Functions)
+        }
+    }
+}
+
 class StockRepository {
-    private val auth = FirebaseAuth.getInstance()
-    private val db = FirebaseFirestore.getInstance()
-    private val functions = FirebaseFunctions.getInstance(FUNCTIONS_REGION)
+    private val client get() = Backend.client
 
     // ---------- Auth ----------
 
-    fun authUid(): Flow<String?> = callbackFlow {
-        val listener = FirebaseAuth.AuthStateListener { trySend(it.currentUser?.uid) }
-        auth.addAuthStateListener(listener)
-        awaitClose { auth.removeAuthStateListener(listener) }
-    }
+    /** The logged-in user's id, or null. Waits while a stored login is being restored. */
+    fun authUid(): Flow<String?> = client.auth.sessionStatus
+        .filter { it is SessionStatus.Authenticated || it is SessionStatus.NotAuthenticated }
+        .map { (it as? SessionStatus.Authenticated)?.session?.user?.id }
+        .distinctUntilChanged()
 
     suspend fun signIn(username: String, pin: String): String {
-        val result = auth.signInWithEmailAndPassword(usernameToEmail(username), pin).await()
-        return result.user!!.uid
+        client.auth.signInWith(Email) {
+            email = usernameToEmail(username)
+            password = pin
+        }
+        return client.auth.currentUserOrNull()?.id ?: error("Login failed.")
     }
 
-    fun signOut() = auth.signOut()
+    suspend fun signOut() {
+        runCatching { client.auth.signOut() }
+            .onFailure { client.auth.clearSession() }
+    }
 
     suspend fun fetchUser(uid: String): AppUser? =
-        db.collection("users").document(uid).get().await().toUser()
-
-    fun userDoc(uid: String): Flow<UserSnapshot> = callbackFlow {
-        val reg = db.collection("users").document(uid).addSnapshotListener { snap, err ->
-            if (err != null) {
-                close(err); return@addSnapshotListener
-            }
-            if (snap != null) trySend(UserSnapshot(snap.toUser(), snap.metadata.isFromCache))
-        }
-        awaitClose { reg.remove() }
-    }
-
-    data class UserSnapshot(val user: AppUser?, val fromCache: Boolean)
+        client.from("profiles").select { filter { eq("id", uid) } }
+            .decodeSingleOrNull<ProfileRow>()?.toUser()
 
     /** Keeps a record of who logged in and when. */
     suspend fun recordLogin(user: AppUser) {
-        db.collection("logins").add(
-            mapOf(
-                "uid" to user.uid,
-                "name" to user.name,
-                "at" to FieldValue.serverTimestamp(),
-                "device" to "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}",
-            )
-        ).await()
+        client.from("logins").insert(buildJsonObject {
+            put("name", user.name)
+            put("device", "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
+        })
     }
 
     // ---------- Live data ----------
 
     fun items(): Flow<List<Item>> =
-        db.collection("items").listen { snap -> snap.documents.mapNotNull { it.toItem() } }
+        liveTable<ItemRow>("items", "id") { it.id }.map { rows -> rows.mapNotNull { it.toItem() } }
 
     fun stock(): Flow<Map<String, StockRecord>> =
-        db.collection("stock").listen { snap ->
-            snap.documents.mapNotNull { it.toStock() }.associateBy { it.itemId }
-        }
+        liveTable<StockRow>("stock", "item_id") { it.itemId }
+            .map { rows -> rows.map { it.toStock() }.filter { it.version > 0 }.associateBy { it.itemId } }
 
     fun users(): Flow<List<AppUser>> =
-        db.collection("users").listen { snap -> snap.documents.mapNotNull { it.toUser() } }
+        liveTable<ProfileRow>("profiles", "id") { it.id }.map { rows -> rows.map { it.toUser() } }
 
-    fun settings(): Flow<AppSettings> = callbackFlow {
-        val reg = db.collection("settings").document("app").addSnapshotListener { snap, err ->
-            if (err != null) {
-                close(err); return@addSnapshotListener
+    fun settings(): Flow<AppSettings> =
+        liveTable<SettingsRow>("settings", "id") { it.id.toString() }
+            .map { rows -> rows.firstOrNull()?.toSettings() ?: AppSettings() }
+
+    /**
+     * A table kept up to date on this phone: loaded once, then changed row by row as Supabase
+     * reports inserts, updates and deletes. Only changed rows travel, which keeps the project
+     * well inside the free plan's data allowance. If the live connection drops and comes back,
+     * the whole table is loaded again so nothing is missed.
+     */
+    private inline fun <reified T : Any> liveTable(
+        table: String,
+        keyColumn: String,
+        crossinline keyOf: (T) -> String,
+    ): Flow<List<T>> = channelFlow {
+        val channel = client.channel("$table-${UUID.randomUUID()}")
+        val events = Channel<PostgresAction?>(Channel.UNLIMITED) // null = load everything again
+        val changes = channel.postgresChangeFlow<PostgresAction>(schema = "public") { this.table = table }
+        launch(start = CoroutineStart.UNDISPATCHED) { changes.collect { events.send(it) } }
+        try {
+            channel.subscribe()
+            val subscribedInTime = withTimeoutOrNull(5_000) {
+                channel.status.first { it == RealtimeChannel.Status.SUBSCRIBED }
+            } != null
+            events.send(null)
+            launch {
+                var skipNext = subscribedInTime
+                channel.status.collect {
+                    if (it == RealtimeChannel.Status.SUBSCRIBED) {
+                        if (skipNext) skipNext = false else events.send(null)
+                    }
+                }
             }
-            trySend(
-                AppSettings(
-                    restaurantName = snap?.getString("restaurantName") ?: "",
-                    whatsappGroupId = snap?.getString("whatsappGroupId") ?: "",
-                    whatsappEnabled = snap?.getBoolean("whatsappEnabled") ?: false,
-                )
-            )
+
+            val rows = LinkedHashMap<String, T>()
+            for (event in events) {
+                when (event) {
+                    null -> {
+                        val all = client.from(table).select().decodeList<T>()
+                        rows.clear()
+                        all.forEach { rows[keyOf(it)] = it }
+                    }
+                    is PostgresAction.Insert -> event.decodeRecord<T>().let { rows[keyOf(it)] = it }
+                    is PostgresAction.Update -> event.decodeRecord<T>().let { rows[keyOf(it)] = it }
+                    is PostgresAction.Delete ->
+                        event.oldRecord[keyColumn]?.jsonPrimitive?.contentOrNull?.let { rows.remove(it) }
+                    else -> continue
+                }
+                send(rows.values.toList())
+            }
+        } finally {
+            withContext(NonCancellable) { runCatching { client.realtime.removeChannel(channel) } }
         }
-        awaitClose { reg.remove() }
+    }.retryWhen { _, attempt ->
+        delay((1_000L shl attempt.coerceAtMost(5).toInt())) // 1 s, 2 s, 4 s … up to 32 s
+        true
     }
 
     // ---------- Writes ----------
@@ -101,166 +178,132 @@ class StockRepository {
      * Replaces the stock count for [item]. Fails with [StockConflictException] if someone else
      * saved the same item after this screen loaded it ([expectedVersion]).
      */
-    suspend fun saveStock(item: Item, batches: List<Batch>, expectedVersion: Long, user: AppUser) {
-        val ref = db.collection("stock").document(item.id)
-        val historyRef = db.collection("stockHistory").document()
+    suspend fun saveStock(item: Item, batches: List<Batch>, expectedVersion: Long, @Suppress("UNUSED_PARAMETER") user: AppUser) {
         try {
-            db.runTransaction { tx ->
-                val current = tx.get(ref)
-                val currentVersion = current.getLong("version") ?: 0L
-                if (currentVersion != expectedVersion) {
-                    throw StockConflictException(current.getString("updatedByName") ?: "Someone")
-                }
-                val batchMaps = batches.map {
-                    mapOf(
-                        "qty" to it.qty,
-                        "useBy" to it.useBy?.toString(),
-                        "source" to it.source.name,
-                    )
-                }
-                val data = mapOf(
-                    "itemId" to item.id,
-                    "batches" to batchMaps,
-                    "totalQty" to batches.sumOf { it.qty },
-                    "updatedBy" to user.uid,
-                    "updatedByName" to user.name,
-                    "updatedAt" to FieldValue.serverTimestamp(),
-                    "version" to currentVersion + 1,
-                )
-                tx.set(ref, data)
-                // Every count is kept, so order quantities can be predicted later.
-                tx.set(
-                    historyRef,
-                    data + mapOf(
-                        "itemName" to item.name,
-                        "unit" to item.unit,
-                        "area" to item.area.name,
-                        "category" to item.category?.name,
-                    )
-                )
-                null
-            }.await()
-        } catch (e: Exception) {
-            val conflict = generateSequence(e as Throwable) { it.cause }
-                .filterIsInstance<StockConflictException>().firstOrNull()
-            throw conflict ?: e
+            client.postgrest.rpc("save_stock", buildJsonObject {
+                put("p_item_id", item.id)
+                put("p_batches", buildJsonArray {
+                    batches.forEach { b ->
+                        add(buildJsonObject {
+                            put("qty", b.qty)
+                            put("use_by", b.useBy?.toString())
+                            put("source", b.source.name)
+                        })
+                    }
+                })
+                put("p_expected_version", expectedVersion)
+            })
+        } catch (e: PostgrestRestException) {
+            val conflict = Regex("CONFLICT:([^\\n]*)").find(e.error + "\n" + e.message)
+            if (conflict != null) throw StockConflictException(conflict.groupValues[1].trim().ifEmpty { "Someone" })
+            throw ServerMessageException(e.error)
         }
     }
 
     suspend fun saveItem(item: Item) {
-        val data = mapOf(
-            "name" to item.name.trim(),
-            "area" to item.area.name,
-            "category" to (if (item.area.hasCategories) item.category?.name else null),
-            "source" to item.source.name,
-            "unit" to item.unit.trim(),
-            "minQty" to item.minQty,
-            "active" to item.active,
-            "updatedAt" to FieldValue.serverTimestamp(),
-        )
-        if (item.id.isEmpty()) db.collection("items").add(data).await()
-        else db.collection("items").document(item.id).set(data, SetOptions.merge()).await()
+        val data = buildJsonObject {
+            put("name", item.name.trim())
+            put("area", item.area.name)
+            put("category", if (item.area.hasCategories) item.category?.name else null)
+            put("source", item.source.name)
+            put("unit", item.unit.trim())
+            put("min_qty", item.minQty)
+            put("active", item.active)
+            put("updated_at", java.time.Instant.now().toString())
+        }
+        if (item.id.isEmpty()) client.from("items").insert(data)
+        else client.from("items").update(data) { filter { eq("id", item.id) } }
     }
 
     suspend fun saveSettings(settings: AppSettings) {
-        db.collection("settings").document("app").set(
-            mapOf(
-                "restaurantName" to settings.restaurantName.trim(),
-                "whatsappGroupId" to settings.whatsappGroupId.trim(),
-                "whatsappEnabled" to settings.whatsappEnabled,
-            ),
-            SetOptions.merge(),
-        ).await()
+        client.from("settings").update(buildJsonObject {
+            put("restaurant_name", settings.restaurantName.trim())
+            put("whatsapp_group_id", settings.whatsappGroupId.trim())
+            put("whatsapp_enabled", settings.whatsappEnabled)
+        }) { filter { eq("id", 1) } }
     }
 
-    // ---------- Cloud Functions (need the Admin SDK) ----------
+    // ---------- Server functions (they need the service key) ----------
 
     suspend fun createUser(name: String, username: String, pin: String, role: Role) {
-        call(
-            "createUser",
-            mapOf("name" to name, "username" to username, "pin" to pin, "role" to role.name)
-        )
+        callFunction("admin-users", buildJsonObject {
+            put("action", "create"); put("name", name); put("username", username)
+            put("pin", pin); put("role", role.name)
+        })
     }
 
     suspend fun updateUser(uid: String, role: Role? = null, active: Boolean? = null, pin: String? = null) {
-        val data = mutableMapOf<String, Any>("uid" to uid)
-        role?.let { data["role"] = it.name }
-        active?.let { data["active"] = it }
-        pin?.let { data["pin"] = it }
-        call("updateUser", data)
+        callFunction("admin-users", buildJsonObject {
+            put("action", "update"); put("uid", uid)
+            role?.let { put("role", it.name) }
+            active?.let { put("active", it) }
+            pin?.let { put("pin", it) }
+        })
     }
 
     suspend fun bootstrapAdmin(name: String, username: String, pin: String) {
-        call("bootstrapAdmin", mapOf("name" to name, "username" to username, "pin" to pin))
+        callFunction("admin-users", buildJsonObject {
+            put("action", "bootstrap"); put("name", name); put("username", username); put("pin", pin)
+        })
     }
 
     /** Builds tonight's report now and sends it to the WhatsApp group. Returns the text. */
-    suspend fun sendReportNow(): String {
-        val result = call("sendReportNow", emptyMap<String, Any>())
-        @Suppress("UNCHECKED_CAST")
-        return ((result as? Map<String, Any?>)?.get("text") as? String) ?: ""
-    }
+    suspend fun sendReportNow(): String =
+        callFunction("send-report", JsonObject(emptyMap()))["text"]?.jsonPrimitive?.contentOrNull ?: ""
 
-    private suspend fun call(name: String, data: Map<String, Any?>): Any? =
-        functions.getHttpsCallable(name).call(data).await().getData()
+    private suspend fun callFunction(name: String, body: JsonObject): JsonObject {
+        val response = client.functions.invoke(name, body)
+        val json = Json.parseToJsonElement(response.bodyAsText()).jsonObject
+        if (json["ok"]?.jsonPrimitive?.booleanOrNull != true) {
+            throw ServerMessageException(json["error"]?.jsonPrimitive?.contentOrNull ?: "The server refused the request.")
+        }
+        return json
+    }
 
     // ---------- Mapping ----------
 
-    private fun <T> Query.listen(map: (com.google.firebase.firestore.QuerySnapshot) -> T): Flow<T> =
-        callbackFlow {
-            val reg = addSnapshotListener { snap, err ->
-                if (err != null) {
-                    close(err); return@addSnapshotListener
-                }
-                if (snap != null) trySend(map(snap))
-            }
-            awaitClose { reg.remove() }
-        }
+    private fun ProfileRow.toUser() = AppUser(
+        uid = id,
+        name = name,
+        username = username,
+        role = enumOrNull<Role>(role) ?: Role.STAFF,
+        active = active,
+    )
 
-    private fun DocumentSnapshot.toUser(): AppUser? {
-        if (!exists()) return null
-        return AppUser(
-            uid = id,
-            name = getString("name") ?: "",
-            username = getString("username") ?: "",
-            role = enumOrNull<Role>(getString("role")) ?: Role.STAFF,
-            active = getBoolean("active") ?: false,
-        )
-    }
-
-    private fun DocumentSnapshot.toItem(): Item? {
-        val area = enumOrNull<Area>(getString("area")) ?: return null
+    private fun ItemRow.toItem(): Item? {
+        val area = enumOrNull<Area>(area) ?: return null
         return Item(
             id = id,
-            name = getString("name") ?: "",
+            name = name,
             area = area,
-            category = enumOrNull<Category>(getString("category")),
-            source = enumOrNull<Source>(getString("source")) ?: Source.ONSITE,
-            unit = getString("unit") ?: "",
-            minQty = getDouble("minQty") ?: 0.0,
-            active = getBoolean("active") ?: true,
+            category = enumOrNull<Category>(category),
+            source = enumOrNull<Source>(source) ?: Source.ONSITE,
+            unit = unit,
+            minQty = minQty,
+            active = active,
         )
     }
 
-    private fun DocumentSnapshot.toStock(): StockRecord? {
-        @Suppress("UNCHECKED_CAST")
-        val raw = get("batches") as? List<Map<String, Any?>> ?: emptyList()
-        val batches = raw.map { m ->
+    private fun StockRow.toStock() = StockRecord(
+        itemId = itemId,
+        batches = batches.map { b ->
             Batch(
-                qty = (m["qty"] as? Number)?.toDouble() ?: 0.0,
-                useBy = (m["useBy"] as? String)?.let { runCatching { LocalDate.parse(it) }.getOrNull() },
-                source = enumOrNull<Source>(m["source"] as? String) ?: Source.ONSITE,
+                qty = b.qty,
+                useBy = b.useBy?.let { runCatching { LocalDate.parse(it) }.getOrNull() },
+                source = enumOrNull<Source>(b.source) ?: Source.ONSITE,
             )
-        }
-        return StockRecord(
-            itemId = id,
-            batches = batches,
-            updatedBy = getString("updatedBy") ?: "",
-            updatedByName = getString("updatedByName") ?: "",
-            updatedAt = getTimestamp("updatedAt")?.toDate(),
-            version = getLong("version") ?: 0L,
-        )
-    }
+        },
+        updatedBy = updatedBy.orEmpty(),
+        updatedByName = updatedByName.orEmpty(),
+        updatedAt = parseTimestamp(updatedAt),
+        version = version,
+    )
+
+    private fun SettingsRow.toSettings() = AppSettings(
+        restaurantName = restaurantName,
+        whatsappGroupId = whatsappGroupId,
+        whatsappEnabled = whatsappEnabled,
+    )
 
     private inline fun <reified E : Enum<E>> enumOrNull(name: String?): E? =
         name?.let { n -> enumValues<E>().firstOrNull { it.name == n } }

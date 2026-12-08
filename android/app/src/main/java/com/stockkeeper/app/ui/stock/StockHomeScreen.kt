@@ -27,7 +27,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.ScrollableTabRow
+import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -116,7 +116,7 @@ fun StockHomeScreen(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
             )
             if (search.isBlank()) {
-                ScrollableTabRow(selectedTabIndex = area.ordinal, edgePadding = 8.dp) {
+                PrimaryScrollableTabRow(selectedTabIndex = area.ordinal, edgePadding = 8.dp) {
                     Area.entries.forEach { a ->
                         Tab(selected = a == area, onClick = { area = a }, text = { Text(a.label) })
                     }

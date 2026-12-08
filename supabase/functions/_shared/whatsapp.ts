@@ -1,4 +1,4 @@
-import { splitMessage } from "./report";
+import { splitMessage } from "./report.ts";
 
 /**
  * Sends text to a WhatsApp group through a WhatsApp gateway.
