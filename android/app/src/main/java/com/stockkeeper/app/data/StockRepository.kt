@@ -36,6 +36,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -45,9 +46,6 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.time.LocalDate
 import java.util.UUID
-
-/** Staff log in with a username and PIN; Supabase Auth stores them as this e-mail. */
-fun usernameToEmail(username: String) = "${username.trim().lowercase()}@stock-app.local"
 
 /** A message from the server meant for the person using the app. */
 class ServerMessageException(message: String) : Exception(message)
@@ -77,10 +75,11 @@ class StockRepository {
         .map { (it as? SessionStatus.Authenticated)?.session?.user?.id }
         .distinctUntilChanged()
 
-    suspend fun signIn(username: String, pin: String): String {
+    suspend fun signIn(email: String, password: String): String {
+        val address = email.trim().lowercase()
         client.auth.signInWith(Email) {
-            email = usernameToEmail(username)
-            password = pin
+            this.email = address
+            this.password = password
         }
         return client.auth.currentUserOrNull()?.id ?: error("Login failed.")
     }
@@ -225,25 +224,43 @@ class StockRepository {
 
     // ---------- Server functions (they need the service key) ----------
 
-    suspend fun createUser(name: String, username: String, pin: String, role: Role) {
+    suspend fun createUser(name: String, email: String, password: String, role: Role, sections: List<Area>) {
         callFunction("admin-users", buildJsonObject {
-            put("action", "create"); put("name", name); put("username", username)
-            put("pin", pin); put("role", role.name)
+            put("action", "create"); put("name", name); put("email", email)
+            put("password", password); put("role", role.name)
+            put("sections", buildJsonArray { sections.forEach { add(JsonPrimitive(it.name)) } })
         })
     }
 
-    suspend fun updateUser(uid: String, role: Role? = null, active: Boolean? = null, pin: String? = null) {
+    /** Changes only the details given; a null leaves that detail as it is. */
+    suspend fun updateUser(
+        uid: String,
+        name: String? = null,
+        email: String? = null,
+        role: Role? = null,
+        sections: List<Area>? = null,
+        active: Boolean? = null,
+        password: String? = null,
+    ) {
         callFunction("admin-users", buildJsonObject {
             put("action", "update"); put("uid", uid)
+            name?.let { put("name", it) }
+            email?.let { put("email", it) }
             role?.let { put("role", it.name) }
+            sections?.let { list -> put("sections", buildJsonArray { list.forEach { add(JsonPrimitive(it.name)) } }) }
             active?.let { put("active", it) }
-            pin?.let { put("pin", it) }
+            password?.let { put("password", it) }
         })
     }
 
-    suspend fun bootstrapAdmin(name: String, username: String, pin: String) {
+    /** Deletes the person's login. Their past counts stay, still showing their name. */
+    suspend fun deleteUser(uid: String) {
+        callFunction("admin-users", buildJsonObject { put("action", "delete"); put("uid", uid) })
+    }
+
+    suspend fun bootstrapAdmin(name: String, email: String, password: String) {
         callFunction("admin-users", buildJsonObject {
-            put("action", "bootstrap"); put("name", name); put("username", username); put("pin", pin)
+            put("action", "bootstrap"); put("name", name); put("email", email); put("password", password)
         })
     }
 
@@ -265,8 +282,9 @@ class StockRepository {
     private fun ProfileRow.toUser() = AppUser(
         uid = id,
         name = name,
-        username = username,
+        email = email,
         role = enumOrNull<Role>(role) ?: Role.STAFF,
+        sections = sections.mapNotNull { enumOrNull<Area>(it) }.sortedBy { it.ordinal },
         active = active,
     )
 

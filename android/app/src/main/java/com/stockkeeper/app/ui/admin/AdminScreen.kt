@@ -49,7 +49,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.stockkeeper.app.MainViewModel
@@ -59,7 +58,11 @@ import com.stockkeeper.app.data.Category
 import com.stockkeeper.app.data.Item
 import com.stockkeeper.app.data.Role
 import com.stockkeeper.app.data.Source
+import com.stockkeeper.app.ui.EmailField
+import com.stockkeeper.app.ui.PasswordField
 import com.stockkeeper.app.ui.common.ChoiceChips
+import com.stockkeeper.app.ui.common.MultiChoiceChips
+import com.stockkeeper.app.ui.looksLikeEmail
 import com.stockkeeper.app.ui.common.fmt
 import com.stockkeeper.app.ui.common.friendlyError
 import kotlinx.coroutines.launch
@@ -70,6 +73,7 @@ private val UNIT_SUGGESTIONS = listOf("kg", "g", "litre", "ml", "pcs", "packet",
 fun AdminScreen(vm: MainViewModel, me: AppUser, onBack: () -> Unit) {
     var tab by rememberSaveable { mutableStateOf(0) }
     var editingItem by remember { mutableStateOf<Item?>(null) }
+    var editingUser by remember { mutableStateOf<AppUser?>(null) }
     var addingUser by remember { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -116,7 +120,7 @@ fun AdminScreen(vm: MainViewModel, me: AppUser, onBack: () -> Unit) {
             }
             when (tab) {
                 0 -> ItemsTab(vm, onEdit = { editingItem = it })
-                1 -> UsersTab(vm, me, ::run)
+                1 -> UsersTab(vm, me, onEdit = { editingUser = it })
                 2 -> SettingsTab(vm, ::run)
             }
         }
@@ -132,12 +136,32 @@ fun AdminScreen(vm: MainViewModel, me: AppUser, onBack: () -> Unit) {
             },
         )
     }
-    if (addingUser) {
-        AddUserDialog(
-            onDismiss = { addingUser = false },
-            onSave = { name, username, pin, role ->
+    if (addingUser || editingUser != null) {
+        PersonDialog(
+            existing = editingUser,
+            me = me,
+            onDismiss = { addingUser = false; editingUser = null },
+            onCreate = { name, email, password, role, sections ->
                 addingUser = false
-                run("Added $name") { vm.repo.createUser(name, username, pin, role) }
+                run("Added $name") { vm.repo.createUser(name, email, password, role, sections) }
+            },
+            onUpdate = { u, name, email, role, sections, active, password ->
+                editingUser = null
+                run("Saved ${name}") {
+                    vm.repo.updateUser(
+                        uid = u.uid,
+                        name = name.takeIf { it != u.name },
+                        email = email.takeIf { it != u.email },
+                        role = role.takeIf { it != u.role },
+                        sections = sections.takeIf { it != u.sections },
+                        active = active.takeIf { it != u.active },
+                        password = password.ifEmpty { null },
+                    )
+                }
+            },
+            onDelete = { u ->
+                editingUser = null
+                run("Deleted ${u.name}") { vm.repo.deleteUser(u.uid) }
             },
         )
     }
@@ -248,100 +272,117 @@ private fun Label(text: String) {
 // ---------------- People ----------------
 
 @Composable
-private fun UsersTab(
-    vm: MainViewModel,
-    me: AppUser,
-    run: (String?, suspend () -> Unit) -> Any,
-) {
+private fun UsersTab(vm: MainViewModel, me: AppUser, onEdit: (AppUser) -> Unit) {
     val users by vm.users.collectAsStateWithLifecycle()
-    var resetting by remember { mutableStateOf<AppUser?>(null) }
     LazyColumn(Modifier.fillMaxSize()) {
+        item {
+            Text(
+                "Tap a person to change their details, sections or password, or to delete them.",
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(16.dp),
+            )
+        }
         items(users, key = { it.uid }) { u ->
             ListItem(
-                headlineContent = { Text(u.name + if (u.uid == me.uid) " (you)" else "") },
+                headlineContent = {
+                    Text(u.name + (if (u.uid == me.uid) " (you)" else "") + if (!u.active) " · switched off" else "")
+                },
                 supportingContent = {
                     Column {
-                        Text("Username: ${u.username}")
-                        if (u.uid != me.uid) {
-                            ChoiceChips(Role.entries, u.role, { it.label }, { r ->
-                                run("${u.name} is now ${r.label}") { vm.repo.updateUser(u.uid, role = r) }
-                            })
-                            TextButton(onClick = { resetting = u }) { Text("Reset PIN") }
-                        } else {
-                            Text(u.role.label)
-                        }
+                        Text(u.email)
+                        Text(
+                            u.role.label + " · " +
+                                (u.sections.joinToString { it.label }.ifEmpty { "No section" })
+                        )
                     }
                 },
-                trailingContent = {
-                    if (u.uid != me.uid) Switch(checked = u.active, onCheckedChange = { on ->
-                        run(if (on) "${u.name} can log in" else "${u.name} can no longer log in") {
-                            vm.repo.updateUser(u.uid, active = on)
-                        }
-                    })
-                },
+                modifier = Modifier.clickable { onEdit(u) },
             )
             HorizontalDivider()
         }
         item { Spacer(Modifier.height(96.dp)) }
     }
-    resetting?.let { u ->
-        var pin by remember { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { resetting = null },
-            title = { Text("New PIN for ${u.name}") },
-            text = { PinField(pin) { pin = it } },
-            confirmButton = {
-                TextButton(enabled = pin.length >= 6, onClick = {
-                    resetting = null
-                    run("PIN changed") { vm.repo.updateUser(u.uid, pin = pin) }
-                }) { Text("Save") }
-            },
-            dismissButton = { TextButton(onClick = { resetting = null }) { Text("Cancel") } },
-        )
-    }
 }
 
+/** Adds a person ([existing] = null) or changes one. */
 @Composable
-private fun PinField(pin: String, onChange: (String) -> Unit) {
-    OutlinedTextField(
-        pin, { onChange(it.filter(Char::isDigit).take(12)) },
-        label = { Text("PIN (at least 6 digits)") }, singleLine = true,
-        visualTransformation = PasswordVisualTransformation(),
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-    )
-}
+private fun PersonDialog(
+    existing: AppUser?,
+    me: AppUser,
+    onDismiss: () -> Unit,
+    onCreate: (String, String, String, Role, List<Area>) -> Unit,
+    onUpdate: (AppUser, String, String, Role, List<Area>, Boolean, String) -> Unit,
+    onDelete: (AppUser) -> Unit,
+) {
+    val isMe = existing?.uid == me.uid
+    var name by remember { mutableStateOf(existing?.name ?: "") }
+    var email by remember { mutableStateOf(existing?.email ?: "") }
+    var password by remember { mutableStateOf("") }
+    var role by remember { mutableStateOf(existing?.role ?: Role.STAFF) }
+    var sections by remember { mutableStateOf(existing?.sections?.toSet() ?: emptySet()) }
+    var active by remember { mutableStateOf(existing?.active ?: true) }
+    var confirmDelete by remember { mutableStateOf(false) }
 
-@Composable
-private fun AddUserDialog(onDismiss: () -> Unit, onSave: (String, String, String, Role) -> Unit) {
-    var name by remember { mutableStateOf("") }
-    var username by remember { mutableStateOf("") }
-    var pin by remember { mutableStateOf("") }
-    var role by remember { mutableStateOf(Role.STAFF) }
-    val usernameOk = Regex("^[a-z0-9._-]{2,30}$").matches(username)
+    val passwordOk = if (existing == null) password.length >= 6 else password.isEmpty() || password.length >= 6
+    val valid = name.isNotBlank() && looksLikeEmail(email) && passwordOk
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Add person") },
+        title = { Text(if (existing == null) "Add person" else "Edit ${existing.name}") },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 OutlinedTextField(name, { name = it }, label = { Text("Name") }, singleLine = true)
-                OutlinedTextField(
-                    username, { username = it.trim().lowercase() },
-                    label = { Text("Username (letters and numbers)") }, singleLine = true,
-                    isError = username.isNotEmpty() && !usernameOk,
+                EmailField(email, { email = it })
+                PasswordField(
+                    password, { password = it },
+                    label = if (existing == null) "Password (6+ characters)" else "New password (leave blank to keep)",
                 )
-                PinField(pin) { pin = it }
+                Label("Sections")
+                MultiChoiceChips(Area.entries, sections, { it.label }, { sections = it })
                 Label("Role")
-                ChoiceChips(Role.entries, role, { it.label }, { role = it })
+                if (isMe) Text("${role.label} (you can't change your own role)")
+                else ChoiceChips(Role.entries, role, { it.label }, { role = it })
+                if (existing != null && !isMe) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp)) {
+                        Text("Can log in", Modifier.weight(1f))
+                        Switch(checked = active, onCheckedChange = { active = it })
+                    }
+                    TextButton(onClick = { confirmDelete = true }) {
+                        Text("Delete this person", color = MaterialTheme.colorScheme.error)
+                    }
+                }
             }
         },
         confirmButton = {
-            TextButton(
-                enabled = name.isNotBlank() && usernameOk && pin.length >= 6,
-                onClick = { onSave(name.trim(), username, pin, role) },
-            ) { Text("Add") }
+            TextButton(enabled = valid, onClick = {
+                val chosen = sections.sortedBy { it.ordinal }
+                val address = email.trim().lowercase()
+                if (existing == null) onCreate(name.trim(), address, password, role, chosen)
+                else onUpdate(existing, name.trim(), address, role, chosen, active, password)
+            }) { Text(if (existing == null) "Add" else "Save") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
+
+    if (confirmDelete && existing != null) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Delete ${existing.name}?") },
+            text = {
+                Text(
+                    "${existing.name} will no longer be able to log in. Stock they counted stays, " +
+                        "still showing their name. To stop them for now but keep the login, " +
+                        "switch off \"Can log in\" instead."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { confirmDelete = false; onDelete(existing) }) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
+        )
+    }
 }
 
 // ---------------- WhatsApp ----------------

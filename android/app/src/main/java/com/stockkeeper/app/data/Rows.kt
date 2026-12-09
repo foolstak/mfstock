@@ -4,11 +4,13 @@ import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.descriptors.PrimitiveKind
 import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
@@ -28,8 +30,9 @@ import java.util.Date
 internal data class ProfileRow(
     val id: String,
     val name: String,
-    val username: String,
+    val email: String,
     val role: String,
+    @Serializable(TextListSerializer::class) val sections: List<String> = emptyList(),
     val active: Boolean = true,
 )
 
@@ -69,6 +72,18 @@ internal data class SettingsRow(
     @SerialName("whatsapp_group_id") val whatsappGroupId: String = "",
     @SerialName("whatsapp_enabled") val whatsappEnabled: Boolean = false,
 )
+
+/** Accepts a Postgres text[] as a JSON list or as text like {KITCHEN,STALL}. */
+internal object TextListSerializer :
+    JsonTransformingSerializer<List<String>>(ListSerializer(String.serializer())) {
+    override fun transformDeserialize(element: JsonElement): JsonElement =
+        if (element is JsonPrimitive && element.isString) {
+            JsonArray(
+                element.content.trim('{', '}').split(',')
+                    .map { it.trim().trim('"') }.filter { it.isNotEmpty() }.map { JsonPrimitive(it) }
+            )
+        } else element
+}
 
 /** Accepts 4, 4.5 or "4.5". */
 internal object FlexibleDouble : KSerializer<Double> {

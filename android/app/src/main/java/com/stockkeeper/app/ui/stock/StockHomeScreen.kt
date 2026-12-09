@@ -34,6 +34,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -65,7 +66,9 @@ fun StockHomeScreen(
     val items by vm.items.collectAsStateWithLifecycle()
     val stock by vm.stock.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
-    var area by rememberSaveable { mutableStateOf(Area.KITCHEN) }
+    // Open on the person's own section; their sections come first in the tabs.
+    val areas = remember(user.sections) { user.sections + Area.entries.filter { it !in user.sections } }
+    var area by rememberSaveable(user.uid) { mutableStateOf(areas.first()) }
     var category by rememberSaveable { mutableStateOf(Category.RAW) }
     var search by rememberSaveable { mutableStateOf("") }
     val today = LocalDate.now()
@@ -116,9 +119,12 @@ fun StockHomeScreen(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
             )
             if (search.isBlank()) {
-                PrimaryScrollableTabRow(selectedTabIndex = area.ordinal, edgePadding = 8.dp) {
-                    Area.entries.forEach { a ->
-                        Tab(selected = a == area, onClick = { area = a }, text = { Text(a.label) })
+                PrimaryScrollableTabRow(selectedTabIndex = areas.indexOf(area).coerceAtLeast(0), edgePadding = 8.dp) {
+                    areas.forEach { a ->
+                        Tab(
+                            selected = a == area, onClick = { area = a },
+                            text = { Text(if (a in user.sections) "${a.label} ★" else a.label) },
+                        )
                     }
                 }
                 if (area.hasCategories) {

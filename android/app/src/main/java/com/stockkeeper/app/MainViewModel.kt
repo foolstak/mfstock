@@ -72,10 +72,10 @@ class MainViewModel : ViewModel() {
     val settings: StateFlow<AppSettings> = live(AppSettings()) { repo.settings() }
 
     /** Returns an error message, or null when logged in. */
-    suspend fun login(username: String, pin: String): String? {
+    suspend fun login(email: String, password: String): String? {
         logoutMessage.value = null
         return try {
-            val uid = repo.signIn(username, pin)
+            val uid = repo.signIn(email, password)
             val user = repo.fetchUser(uid)
             if (user == null || !user.active) {
                 repo.signOut()

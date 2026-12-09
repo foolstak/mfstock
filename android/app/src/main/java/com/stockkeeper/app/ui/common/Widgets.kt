@@ -44,6 +44,26 @@ fun <T> ChoiceChips(
     }
 }
 
+/** A row of chips where any number can be selected. */
+@Composable
+fun <T> MultiChoiceChips(
+    options: List<T>,
+    selected: Set<T>,
+    label: (T) -> String,
+    onChange: (Set<T>) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    FlowRow(modifier = modifier, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        options.forEach { option ->
+            FilterChip(
+                selected = option in selected,
+                onClick = { onChange(if (option in selected) selected - option else selected + option) },
+                label = { Text(label(option)) },
+            )
+        }
+    }
+}
+
 @Composable
 fun Tag(text: String, color: Color = MaterialTheme.colorScheme.secondaryContainer) {
     AssistChip(

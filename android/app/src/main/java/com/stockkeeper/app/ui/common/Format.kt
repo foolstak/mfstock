@@ -43,7 +43,7 @@ fun Date.pretty(): String {
 fun friendlyError(e: Throwable): String = when {
     e is ServerMessageException || e is StockConflictException -> e.message ?: "Something went wrong."
     e is AuthRestException && (e.message ?: "").contains("invalid", ignoreCase = true) ->
-        "Wrong username or PIN."
+        "Wrong e-mail address or password."
     e is AuthRestException && (e.message ?: "").contains("banned", ignoreCase = true) ->
         "This account has been disabled. Ask the admin."
     e is HttpRequestException || e is HttpRequestTimeoutException || e is java.io.IOException ->

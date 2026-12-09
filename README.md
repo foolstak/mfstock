@@ -13,9 +13,10 @@ count at the same time and everyone sees each other's updates straight away.
 ## What the app does
 
 **Everyone (staff)**
-- Logs in with their own username and PIN. Every count is saved with their name and the time,
-  and each login is recorded with the device it was made on.
-- Sees the stock in four tabs: **Kitchen**, **Stall**, **FOH** and **Toilets**. Kitchen and Stall
+- Logs in with their own e-mail address and password. Every count is saved with their name and
+  the time, and each login is recorded with the device it was made on.
+- Sees the stock in four tabs: **Kitchen**, **Stall**, **FOH** and **Toilets**. The app opens on
+  the person's own section; their sections come first and are marked ★. Kitchen and Stall
   are split into **Raw ingredients** and **Premade** (dosa batter, poriyal and so on).
 - Taps an item to count it. They enter one line per use-by date (quantity, use-by date, and
   whether it came from the franchisor or was made onsite), so 5 tubs till Tuesday and 3 till
@@ -38,7 +39,11 @@ count at the same time and everyone sees each other's updates straight away.
 - **Items**: name, section, raw or premade, **from franchisor or made onsite**, the **unit**
   staff count in (kg, tub, packet and so on), and the "running low" minimum. Items are hidden
   rather than deleted, so their history is kept.
-- **People**: add staff, managers and admins; change roles; reset PINs; switch a login off.
+- **People**: add, edit and delete staff, managers and admins. Each person has a name, e-mail
+  address, password, role, and one or more **sections** (Kitchen, Stall, FOH, Toilets). The admin
+  can change any of these, set a new password when someone forgets theirs, switch a login off
+  for a while, or delete the person. Deleting someone keeps the stock they counted, still showing
+  their name. The app won't let the last active admin be removed, switched off or demoted.
 - **WhatsApp**: the restaurant name, the group to send to, and the on/off switch for the
   10:30 pm report.
 
@@ -55,11 +60,13 @@ when), so that data will already be building up when the prediction feature is a
 ### 1. Supabase project (free)
 1. Sign up at <https://supabase.com> and create a project on the **Free** plan. Pick the region
    nearest the restaurant (Mumbai for India). Note the database password somewhere safe.
-2. **SQL Editor → New query**: paste all of `supabase/migrations/0001_init.sql` and run it.
+2. **SQL Editor → New query**: paste all of `supabase/migrations/0001_init.sql` and run it. Then do
+   the same with `0002_email_login_sections.sql`. Run the files in number order; when a later
+   version adds a new file, run just that one.
 3. **Authentication → Sign In / Providers**:
    - Keep **Email** turned on.
    - Turn **off** "Allow new users to sign up". Only the admin adds people, from the app.
-   Staff never see an e-mail: the username `priya` is stored as `priya@stock-app.local`.
+   - "Confirm email" doesn't matter here: people the admin adds can log in straight away.
 4. **Project Settings → API Keys**: copy the project URL and the **publishable** key (or the
    legacy **anon** key). Both are safe to put in the app. Never put the **secret** or
    **service_role** key in the app.
@@ -113,11 +120,14 @@ The APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. Insta
 restaurant's phones or tablets. For installs you can update reliably, build a signed release.
 
 ### 6. First login
-1. On the login screen, tap **First-time setup: create the admin**. This works only once.
+1. On the login screen, tap **First-time setup: create the admin** and enter your name, e-mail
+   address and a password. This works only once.
 2. Log in as the admin. In **Admin → WhatsApp**, enter the restaurant name and group ID, switch
    the nightly report on, and tap **Send a test report now**.
 3. **Admin → Items**: add everything staff will count.
-4. **Admin → People**: add staff and managers, each with their own username and PIN.
+4. **Admin → People**: add staff and managers, each with their own e-mail address, password and
+   sections. Tell each person their password; they can't reset it themselves. If someone
+   forgets theirs, the admin sets a new one in **Admin → People**.
 
 ## Staying on the free plan
 At the time of writing, Supabase's free plan includes a 500 MB database, 5 GB of data transfer a
@@ -134,7 +144,7 @@ month, 200 live connections at once, and 500,000 function calls a month. Check
 ## Data layout (Postgres)
 | Table | Contents |
 |---|---|
-| `profiles` | name, username, role (`STAFF`/`MANAGER`/`ADMIN`), active; one row per login |
+| `profiles` | name, email, role (`STAFF`/`MANAGER`/`ADMIN`), sections, active; one row per login |
 | `items` | name, area, category, source, unit, min_qty, active |
 | `stock` | the latest count per item: `batches[{qty, use_by, source}]`, updated_by, updated_by_name, updated_at, version |
 | `stock_history` | every count ever saved (for order prediction later) |

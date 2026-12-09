@@ -12,7 +12,8 @@ export function adminClient(): SupabaseClient {
 export interface Profile {
   id: string;
   name: string;
-  username: string;
+  email: string;
+  sections: string[];
   role: "STAFF" | "MANAGER" | "ADMIN";
   active: boolean;
 }

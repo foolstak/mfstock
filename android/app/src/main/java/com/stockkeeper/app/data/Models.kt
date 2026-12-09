@@ -74,8 +74,10 @@ data class StockRecord(
 data class AppUser(
     val uid: String,
     val name: String,
-    val username: String,
+    val email: String,
     val role: Role,
+    /** The sections this person works in; empty means none in particular. */
+    val sections: List<Area>,
     val active: Boolean,
 ) {
     val isManager: Boolean get() = role == Role.MANAGER || role == Role.ADMIN
